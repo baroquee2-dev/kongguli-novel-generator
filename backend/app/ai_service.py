@@ -10,21 +10,59 @@ def clean_json_string(text: str) -> str:
     if not text:
         return ""
     text = text.strip()
-    # 移除 <think>...</think> 思考過程標籤 (部分推理思考模型)
+    # 移除常見推理/思考模型的思考標籤 (DeepSeek-R1 / Qwen 3 / Gemma 4 等)
     text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
-    # 移除 ```json 或 ```
-    match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text)
-    if match:
-        return match.group(1).strip()
+    text = re.sub(r"<thought>[\s\S]*?</thought>", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"<reasoning>[\s\S]*?</reasoning>", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"<\|channel>thought[\s\S]*?<channel\|>", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"<\|thought\|>[\s\S]*?<\|thought\|>", "", text, flags=re.IGNORECASE).strip()
+
+    # 若思考標籤未閉合（例如被截斷或模型忘記關閉），但後方仍含有 JSON 物件
+    if re.match(r"^<(?:think|thought|reasoning|\|thought\|)>", text, flags=re.IGNORECASE):
+        brace_idx = text.find("{")
+        if brace_idx != -1:
+            text = text[brace_idx:].strip()
+
+    # 提取 Markdown 程式碼區塊（若有多個區塊，優先挑選含 story_continuation 或最後一個 JSON 區塊）
+    code_blocks = re.findall(r"```(?:json)?\s*([\s\S]*?)\s*```", text, flags=re.IGNORECASE)
+    if code_blocks:
+        for blk in reversed(code_blocks):
+            b = blk.strip()
+            if '"story_continuation"' in b or (b.startswith("{") and b.endswith("}")) or (b.startswith("[") and b.endswith("]")):
+                return b
+        return code_blocks[-1].strip()
+
+    # 處理未閉合的 Markdown 程式碼區塊（例如因 max_tokens 截斷缺少結尾 ```）
+    unclosed_fence = re.match(r"^```(?:json)?\s*([\s\S]+)$", text, flags=re.IGNORECASE)
+    if unclosed_fence:
+        return unclosed_fence.group(1).strip()
+
     return text
 
 
+def _sanitize_invalid_json_escapes(text: str) -> str:
+    r"""
+    修復本機 LLM 常見的無效 JSON 跳脫字元（如 Markdown 斜體 \*、\'、\_ 等），
+    避免 json.loads 因 Invalid \escape 直接報錯。
+    """
+    if not text:
+        return ""
+    # 常見 Markdown 跳脫直接還原為原字元（保留星號斜體美觀）
+    fixed = text.replace(r'\*', '*').replace(r"\'", "'").replace(r'\_', '_').replace(r'\~', '~')
+    # 其餘任何不屬於合法 JSON 跳脫 (\" \\ \/ \b \f \n \r \t \uXXXX) 的單一反斜線，改為雙反斜線
+    fixed = re.sub(r'(?<!\\)\\(?!(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))', r'\\\\', fixed)
+    return fixed
+
+
 def repair_json_string(candidate: str) -> str:
-    """嘗試修復常見的無效 JSON 格式（如尾隨逗號、未閉合字串/括號等截斷情況）"""
+    """嘗試修復常見的無效 JSON 格式（如無效跳脫、尾隨逗號、未閉合字串/括號等截斷情況）"""
     if not candidate:
         return ""
+    # 0. 修復無效反斜線跳脫（如 \*、\' 等）
+    fixed = _sanitize_invalid_json_escapes(candidate)
+
     # 1. 移除尾隨逗號：例如 {"a": 1,} -> {"a": 1} 或 [1, 2,] -> [1, 2]
-    fixed = re.sub(r',\s*([\]}])', r'\1', candidate)
+    fixed = re.sub(r',\s*([\]}])', r'\1', fixed)
     
     # 2. 檢測並補齊未閉合的引號與括號（因截斷引發的語法破損）
     in_string = False
@@ -65,74 +103,114 @@ def repair_json_string(candidate: str) -> str:
     return fixed
 
 
+def _unescape_extracted_text(val: str) -> str:
+    """將正則救援提取出的字串內容還原換行、引號與斜體跳脫"""
+    if not val:
+        return ""
+    val = val.replace(r'\n', '\n').replace(r'\r', '').replace(r'\t', '\t')
+    val = val.replace(r'\"', '"').replace(r"\'", "'").replace(r'\*', '*').replace(r'\_', '_')
+    val = val.replace(r'\\', '\\')
+    return val.strip()
+
+
 def extract_game_turn_fallback(text: str) -> Optional[Dict[str, Any]]:
     """
-    終極救援提取器：當 JSON 語法嚴重破損、包含未轉義字元或截斷時，用強健正則直接救援出核心劇情與選項
+    終極救援提取器：當 JSON 語法嚴重破損、包含未轉義雙引號/無效跳脫字元或截斷時，
+    用強健正則直接救援出核心劇情、選項與數值狀態。
     """
     if not text or not text.strip():
         return None
         
     result: Dict[str, Any] = {}
     
-    # 1. 提取 story_continuation
+    # 1. 提取 story_continuation（相容常見別名，容忍內文含有未轉義 ASCII 雙引號或省略逗號）
+    next_keys = r'(?:choices|options|status_summary|updated_player_stats|stats_changes|player_stats|round)'
     story_match = re.search(
-        r'"(?:story_continuation|story)"\s*:\s*"([\s\S]*?)(?=",\s*"(?:choices|options|status_summary|updated_player_stats|stats_changes)"|"\s*}|$)', 
+        rf'"(?:story_continuation|story|narrative|story_text|content|plot|劇情|正文)"\s*:\s*"([\s\S]*?)(?="\s*,?\s*"{next_keys}"\s*:|"\s*}}|$)',
         text
     )
     if story_match:
-        story_text = story_match.group(1).strip()
-        story_text = re.sub(r'\\n', '\n', story_text)
-        story_text = re.sub(r'\\"', '"', story_text)
-        result["story_continuation"] = story_text
+        result["story_continuation"] = _unescape_extracted_text(story_match.group(1))
     elif "story_continuation" in text:
         # 極端截斷：找不到後續引號或標籤，取 story_continuation 後方所有文字
         after_key = text.split("story_continuation", 1)[1]
-        m = re.search(r':\s*"?([\s\S]*?)(?="?\s*,\s*"?choices|$)', after_key)
+        m = re.search(r':\s*"?([\s\S]*?)(?="?\s*,?\s*"?(?:choices|options)|$)', after_key)
         if m:
             clean_val = m.group(1).strip('"\n\r ')
-            clean_val = re.sub(r'\\n', '\n', clean_val)
-            clean_val = re.sub(r'\\"', '"', clean_val)
-            result["story_continuation"] = clean_val
+            result["story_continuation"] = _unescape_extracted_text(clean_val)
 
     # 2. 提取 choices
     choices = []
-    choices_block_match = re.search(r'"(?:choices|options)"\s*:\s*\[([\s\S]*?)\]', text)
-    choices_block = choices_block_match.group(1) if choices_block_match else text
-    
-    opt_matches = re.findall(r'"text"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"(?:\s*,\s*"hint"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)")?', choices_block)
-    if opt_matches:
-        for idx, (t, h) in enumerate(opt_matches, 1):
-            choices.append({
-                "id": f"opt-{idx}",
-                "text": t.replace('\\"', '"').replace('\\n', '\n').strip(),
-                "hint": h.replace('\\"', '"').strip() if h else ""
-            })
-    else:
-        str_options = re.findall(r'"([^"\n\r]{4,60})"', choices_block)
-        for idx, opt_str in enumerate(str_options[:5], 1):
-            if opt_str not in ["choices", "story_continuation", "status_summary", "updated_player_stats", "stats_changes", "id", "text", "hint"]:
-                choices.append({
-                    "id": f"opt-{idx}",
-                    "text": opt_str.strip(),
-                    "hint": ""
-                })
+    choices_block_match = re.search(r'"(?:choices|options)"\s*:\s*\[([\s\S]*?)(?:\]|$)', text)
+    if choices_block_match:
+        choices_block = choices_block_match.group(1)
+        # 優先嘗試將 choices 區塊直接當作 JSON 陣列解析（因為大多數時候 choices 區塊本身是合法 JSON）
+        try:
+            parsed_choices = json.loads(repair_json_string(f"[{choices_block}]"), strict=False)
+            if isinstance(parsed_choices, list):
+                for idx, opt in enumerate(parsed_choices, 1):
+                    if isinstance(opt, dict) and opt.get("text"):
+                        choices.append({
+                            "id": str(opt.get("id") or f"opt-{idx}"),
+                            "text": str(opt.get("text")).strip(),
+                            "hint": str(opt.get("hint") or "").strip()
+                        })
+                    elif isinstance(opt, str) and opt.strip():
+                        choices.append({
+                            "id": f"opt-{idx}",
+                            "text": opt.strip(),
+                            "hint": ""
+                        })
+        except Exception:
+            pass
+
+        if not choices:
+            opt_matches = re.findall(
+                r'"text"\s*:\s*"([\s\S]*?)"(?:\s*,\s*"hint"\s*:\s*"([\s\S]*?)")?(?=\s*\}|\s*,)',
+                choices_block
+            )
+            if opt_matches:
+                for idx, (t, h) in enumerate(opt_matches, 1):
+                    choices.append({
+                        "id": f"opt-{idx}",
+                        "text": _unescape_extracted_text(t),
+                        "hint": _unescape_extracted_text(h) if h else ""
+                    })
+            else:
+                str_options = re.findall(r'"([^"\n\r]{4,80})"', choices_block)
+                for idx, opt_str in enumerate(str_options[:5], 1):
+                    if opt_str not in ["choices", "options", "story_continuation", "status_summary", "updated_player_stats", "stats_changes", "id", "text", "hint"]:
+                        choices.append({
+                            "id": f"opt-{idx}",
+                            "text": opt_str.strip(),
+                            "hint": ""
+                        })
     if choices:
         result["choices"] = choices
 
-    # 3. 提取 updated_player_stats
-    stats_match = re.search(r'"updated_player_stats"\s*:\s*"([\s\S]*?)(?=",\s*"|"}|$)', text)
-    if stats_match:
-        result["updated_player_stats"] = stats_match.group(1).replace('\\"', '"').replace('\\n', '\n').strip()
+    # 3. 提取 updated_player_stats（同時支援字串或巢狀物件格式）
+    stats_str_match = re.search(r'"updated_player_stats"\s*:\s*"([\s\S]*?)(?="\s*,?\s*"\w+"\s*:|"\s*}|$)', text)
+    if stats_str_match:
+        result["updated_player_stats"] = _unescape_extracted_text(stats_str_match.group(1))
+    else:
+        stats_obj_match = re.search(r'"updated_player_stats"\s*:\s*(\{[\s\S]*?\})', text)
+        if stats_obj_match:
+            try:
+                stats_obj = json.loads(repair_json_string(stats_obj_match.group(1)), strict=False)
+                if isinstance(stats_obj, dict):
+                    result["updated_player_stats"] = "\n".join(f"{k}：{v}" for k, v in stats_obj.items())
+            except Exception:
+                pass
 
     # 4. 提取 stats_changes
-    changes_match = re.search(r'"stats_changes"\s*:\s*"([\s\S]*?)(?=",\s*"|"}|$)', text)
+    changes_match = re.search(r'"stats_changes"\s*:\s*"([\s\S]*?)(?="\s*,?\s*"\w+"\s*:|"\s*}|$)', text)
     if changes_match:
-        result["stats_changes"] = changes_match.group(1).replace('\\"', '"').strip()
+        result["stats_changes"] = _unescape_extracted_text(changes_match.group(1))
 
     # 5. 提取 status_summary
-    summary_match = re.search(r'"status_summary"\s*:\s*"([\s\S]*?)(?=",\s*"|"}|$)', text)
+    summary_match = re.search(r'"status_summary"\s*:\s*"([\s\S]*?)(?="\s*,?\s*"\w+"\s*:|"\s*}|$)', text)
     if summary_match:
-        result["status_summary"] = summary_match.group(1).replace('\\"', '"').strip()
+        result["status_summary"] = _unescape_extracted_text(summary_match.group(1))
 
     # 若成功提取到了 story_continuation，代表救援成功！
     if result.get("story_continuation"):
@@ -141,18 +219,30 @@ def extract_game_turn_fallback(text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def extract_json_data(text: str) -> Any:
-    """超強多層容錯的 JSON 提取器，支援 Markdown 程式碼區塊、控制字元換行、截斷補齊與正則救援"""
+def extract_json_data(text: str, expected_type: Optional[str] = None) -> Any:
+    r"""
+    超強多層容錯的 JSON 提取器，支援：
+    - 思考標籤 (<think>/<thought>/<|channel>thought) 與 Markdown 區塊清理
+    - 無效跳脫字元修復 (\*、\' 等) 與控制字元換行 (strict=False)
+    - 物件優先保護（避免外層 JSON 破損時誤把內層 choices 陣列當作頂層回傳）
+    - 截斷補齊與遊戲回合專用正則救援
+    """
     if not text or not text.strip():
         raise Exception("AI 模型回傳內容為空白")
         
     text = text.strip()
     cleaned = clean_json_string(text)
     
-    # 策略 1：直接以 strict=False 解析（允許字串內包含 raw 換行符等控制字元）
-    for target in [cleaned, text]:
+    # 策略 1：直接以 strict=False 解析（含無效跳脫修復）
+    for target in [cleaned, _sanitize_invalid_json_escapes(cleaned), text, _sanitize_invalid_json_escapes(text)]:
+        if not target:
+            continue
         try:
-            return json.loads(target, strict=False)
+            res = json.loads(target, strict=False)
+            if isinstance(res, (dict, list)):
+                if expected_type == "object" and isinstance(res, list):
+                    continue
+                return res
         except Exception:
             pass
 
@@ -163,16 +253,20 @@ def extract_json_data(text: str) -> Any:
     right_bracket = cleaned.rfind(']')
 
     try_object_first = True
-    if left_bracket != -1 and (left_brace == -1 or left_bracket < left_brace):
+    if expected_type == "list":
+        try_object_first = False
+    elif expected_type == "object":
+        try_object_first = True
+    elif left_bracket != -1 and (left_brace == -1 or left_bracket < left_brace):
         try_object_first = False
 
     def try_parse_object():
         if left_brace != -1:
             candidate = cleaned[left_brace:right_brace+1] if right_brace > left_brace else cleaned[left_brace:]
-            for t in [candidate, repair_json_string(candidate)]:
+            for t in [candidate, _sanitize_invalid_json_escapes(candidate), repair_json_string(candidate)]:
                 try:
                     res = json.loads(t, strict=False)
-                    if isinstance(res, (dict, list)):
+                    if isinstance(res, dict):
                         return res
                 except Exception:
                     pass
@@ -181,17 +275,27 @@ def extract_json_data(text: str) -> Any:
     def try_parse_list():
         if left_bracket != -1:
             candidate = cleaned[left_bracket:right_bracket+1] if right_bracket > left_bracket else cleaned[left_bracket:]
-            for t in [candidate, repair_json_string(candidate)]:
+            for t in [candidate, _sanitize_invalid_json_escapes(candidate), repair_json_string(candidate)]:
                 try:
                     res = json.loads(t, strict=False)
-                    if isinstance(res, (dict, list)):
+                    if isinstance(res, list):
                         return res
                 except Exception:
                     pass
         return None
 
+    parsed = None
     if try_object_first:
-        parsed = try_parse_object() or try_parse_list()
+        parsed = try_parse_object()
+        # ★ 關鍵防護：若外層明顯是物件（{ 在 [ 之前，或呼叫方明確要求 object），
+        # 切勿直接退回 try_parse_list() 誤抓裡面的 "choices": [...] 陣列！
+        # 應優先啟動遊戲回合正則救援器，再視情況嘗試 list。
+        if parsed is None:
+            fallback_data = extract_game_turn_fallback(cleaned) or extract_game_turn_fallback(text)
+            if fallback_data:
+                return fallback_data
+            if expected_type != "object" and (left_brace == -1 or (left_bracket != -1 and left_bracket < left_brace)):
+                parsed = try_parse_list()
     else:
         parsed = try_parse_list() or try_parse_object()
 
@@ -203,15 +307,16 @@ def extract_json_data(text: str) -> Any:
     if fallback_data:
         return fallback_data
 
-    # 策略 5：若全文為不含 JSON 標籤的小說純文字正文（長度 > 30）
-    if not text.startswith('{') and len(text) > 30 and 'story_continuation' not in text:
+    # 策略 5：若全文為不含 JSON 結構的小說純文字正文（長度 > 20），直接救援為劇情正文
+    plain_candidate = cleaned or text
+    if not plain_candidate.startswith('{') and len(plain_candidate) > 20 and '"story_continuation"' not in plain_candidate:
         return {
-            "story_continuation": text.strip(),
+            "story_continuation": plain_candidate.strip(),
             "choices": []
         }
 
     # 若歷經所有策略依然無法提取，丟出乾淨易懂的錯誤訊息
-    preview = text[:150] + ("..." if len(text) > 150 else "")
+    preview = plain_candidate[:150] + ("..." if len(plain_candidate) > 150 else "")
     raise Exception(f"AI 回應格式未能成功轉換為 JSON。原始文字開頭：{preview}")
 
 class AIService:
@@ -298,13 +403,18 @@ class AIService:
         }
 
         yielded_chars_count = 0
+        reasoning_chars_count = 0
         content_filter_triggered = False
+        is_local = provider == "custom" or "127.0.0.1" in base_url or "localhost" in base_url
+        req_timeout = httpx.Timeout(300.0, connect=15.0) if is_local else httpx.Timeout(120.0, connect=15.0)
 
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=req_timeout) as client:
             async with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
                 if resp.status_code != 200:
                     err = await resp.aread()
                     err_msg = err.decode('utf-8', errors='ignore')
+                    if any(k in err_msg.lower() for k in ("context length", "n_ctx", "n_keep")):
+                        raise Exception(f"【本機模型上下文長度不足 (Context Length Exceeded)】目前提示詞長度已超過 LM Studio 載入模型的 Context Length 上限。請在 LM Studio 載入設定中將 Context Length 調高（建議 8192 或以上）後重新載入模型。原始訊息：{err_msg[:260]}")
                     raise Exception(f"AI API 請求失敗 (HTTP {resp.status_code}): {err_msg}")
                 async for line in resp.aiter_lines():
                     line = line.strip()
@@ -328,6 +438,10 @@ class AIService:
                                 if content:
                                     yielded_chars_count += len(content)
                                     yield content
+                                else:
+                                    r_chunk = delta.get("reasoning_content") or delta.get("reasoning")
+                                    if r_chunk:
+                                        reasoning_chars_count += len(r_chunk)
                         except Exception:
                             pass
 
@@ -335,6 +449,8 @@ class AIService:
             raise Exception("【AI 拒絕回答】內容觸發了模型的安全審查過濾機制 (content_filter)，請調整章節設定或敏感描寫後重試。")
 
         if yielded_chars_count == 0:
+            if reasoning_chars_count > 0:
+                raise Exception(f"【思考推理耗盡輸出額度】模型 ({model}) 產生了 {reasoning_chars_count} 字的思考內容 (reasoning_content)，但未輸出最終正文。建議：於設定調高 Max Tokens，或在 LM Studio 中關閉該模型的思考/Thinking 模式。")
             raise Exception(f"【AI 回傳空白】AI 模型 ({model}) 請求成功但未輸出任何文字內容 (產出字數為 0)。請檢查模型名稱是否正確，或嘗試換用其他模型。")
 
     @staticmethod
@@ -512,21 +628,41 @@ class AIService:
             "max_tokens": max_tokens
         }
 
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        is_local = provider == "custom" or "127.0.0.1" in base_url or "localhost" in base_url
+        req_timeout = httpx.Timeout(300.0, connect=15.0) if is_local else httpx.Timeout(120.0, connect=15.0)
+
+        async with httpx.AsyncClient(timeout=req_timeout) as client:
             resp = await client.post(endpoint, headers=headers, json=payload)
             if resp.status_code != 200:
-                raise Exception(f"AI API 請求失敗 (HTTP {resp.status_code}): {resp.text}")
+                err_text = resp.text
+                if any(k in err_text.lower() for k in ("context length", "n_ctx", "n_keep")):
+                    raise Exception(f"【本機模型上下文長度不足 (Context Length Exceeded)】提示詞長度已超過 LM Studio 載入模型的 Context Length 上限。請在 LM Studio 載入設定中調高 Context Length（建議 8192 或以上）後重新載入模型。原始訊息：{err_text[:260]}")
+                raise Exception(f"AI API 請求失敗 (HTTP {resp.status_code}): {err_text}")
             data = resp.json()
             choices = data.get("choices", [])
             if not choices:
                 raise Exception(f"【AI 回傳異常】未收到任何生成選項: {data}")
             
             choice = choices[0]
-            if choice.get("finish_reason") == "content_filter":
+            finish_reason = choice.get("finish_reason")
+            if finish_reason == "content_filter":
                 raise Exception("【AI 拒絕回答】觸發內容安全過濾機制 (content_filter)。請調整設定或描述後重試。")
 
-            content = choice.get("message", {}).get("content", "")
+            message = choice.get("message", {}) or {}
+            content = message.get("content") or ""
+            reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+
             if not content or not content.strip():
+                # 本機思考型模型（如 Gemma 4 / Qwen 3 / DeepSeek-R1）在 LM Studio 有時會將 JSON 或全文留在 reasoning_content
+                if reasoning and reasoning.strip():
+                    if '"story_continuation"' in reasoning or ('{' in reasoning and '}' in reasoning):
+                        return reasoning
+                    if finish_reason == "length":
+                        raise Exception(
+                            f"【思考過程耗盡輸出額度】本機模型 ({model}) 將全部 {max_tokens} tokens 用於內部思考 (reasoning_content，共 {len(reasoning)} 字)，尚未產出最終正文。"
+                            "建議：1) 在設定中調高 Max Tokens；2) 或於 LM Studio 中關閉該模型的 Thinking / 思考模式。"
+                        )
+                    return reasoning
                 raise Exception(f"【AI 回傳空白】AI 模型 ({model}) 回傳了空白內容。")
             return content
 

@@ -29,7 +29,7 @@ from app.db import (
     export_sillytavern_v2_dict, list_chat_sessions, get_chat_session, save_chat_session,
     delete_chat_session, create_new_chat_session
 )
-from app.ai_service import AIService, clean_json_string, extract_json_data
+from app.ai_service import AIService, clean_json_string, extract_json_data, extract_game_turn_fallback
 from app.rag_service import RAGService
 from app import prompts
 
@@ -572,24 +572,37 @@ def build_game_timeline_context(history: List[GameTurnHistoryItem]) -> tuple[str
         return ("", "（這是遊戲的第一個分歧決策點，尚無歷史紀錄）")
 
     total_turns = len(history)
+    max_recent = 3
+    max_early_entries = 12
+
+    def _format_recent_turn(h: GameTurnHistoryItem) -> str:
+        act_type_tag = "【玩家自由鍵入行動】" if h.choice_type == 'custom' else "【玩家選擇之選項】"
+        seg = (h.story_segment or "").strip()
+        if len(seg) > 900:
+            seg = seg[:900] + "..."
+        return f"--- [第 {h.round} 回合] ---\n情境描述：{seg}\n{act_type_tag}：{h.player_action}"
     
-    # 若回合數 <= 4，全部保留為即時詳細情境
-    if total_turns <= 4:
-        recent_lines = []
-        for h in history:
-            act_type_tag = "【玩家自由鍵入行動】" if h.choice_type == 'custom' else "【玩家選擇之選項】"
-            recent_lines.append(f"--- [第 {h.round} 回合] ---\n情境描述：{h.story_segment}\n{act_type_tag}：{h.player_action}")
+    # 若回合數 <= 3，全部保留為即時詳細情境
+    if total_turns <= max_recent:
+        recent_lines = [_format_recent_turn(h) for h in history]
         recent_block = "\n\n".join(recent_lines)
         return ("", recent_block)
 
-    # 若回合數 > 4：前 1 ~ N-4 回合提煉為大事記時間線
-    early_history = history[:-4]
-    recent_history = history[-4:]
+    # 若回合數 > 3：前 1 ~ N-3 回合提煉為大事記時間線（最多保留最近 12 筆濃縮紀事，避免本機小視窗模型溢位）
+    early_history = history[:-max_recent]
+    recent_history = history[-max_recent:]
+
+    omitted_count = 0
+    if len(early_history) > max_early_entries:
+        omitted_count = len(early_history) - max_early_entries
+        early_history = early_history[-max_early_entries:]
 
     timeline_entries = []
+    if omitted_count > 0:
+        timeline_entries.append(f"* （更早之前的 {omitted_count} 回合已略過以保留上下文空間）")
     for h in early_history:
         clean_story = (h.story_segment or "").strip().replace("\n", " ")
-        story_synopsis = clean_story[:120] + "..." if len(clean_story) > 120 else clean_story
+        story_synopsis = clean_story[:85] + "..." if len(clean_story) > 85 else clean_story
         act_desc = (h.player_action or "").strip()
         timeline_entries.append(
             f"* 【第 {h.round} 回合大事記】：玩家做出抉擇「{act_desc}」-> 局勢發展：{story_synopsis}"
@@ -597,15 +610,12 @@ def build_game_timeline_context(history: List[GameTurnHistoryItem]) -> tuple[str
 
     timeline_text = (
         "【★★★★★ 長時記憶：冒險全歷程大事記時間線 (Adventure Timeline Chain) ★★★★★】\n"
-        "（以下是自第 1 回合起累積的大事記因果鏈，請嚴格前後呼應，維持長線因果閉環，杜絕吃書矛盾）：\n\n"
-        + "\n\n".join(timeline_entries)
+        "（以下是先前累積的大事記因果鏈，請嚴格前後呼應，維持長線因果閉環，杜絕吃書矛盾）：\n\n"
+        + "\n".join(timeline_entries)
         + "\n\n"
     )
 
-    recent_lines = []
-    for h in recent_history:
-        act_type_tag = "【玩家自由鍵入行動】" if h.choice_type == 'custom' else "【玩家選擇之選項】"
-        recent_lines.append(f"--- [第 {h.round} 回合] ---\n情境描述：{h.story_segment}\n{act_type_tag}：{h.player_action}")
+    recent_lines = [_format_recent_turn(h) for h in recent_history]
     recent_block = "\n\n".join(recent_lines)
 
     return (timeline_text, recent_block)
@@ -763,40 +773,95 @@ async def api_ai_game_turn(req: GameTurnRequest):
 請根據上述遊戲設定、長時記憶因果鏈以及頂層規則約束，推演接下來發生的劇情，並產出下一輪恰好 {target_choice_count} 個選項：
 """
 
+    def _coerce_text_field(val: Any, multiline: bool = False) -> str:
+        """安全將 AI 回傳的任意型別欄位 (str / dict / list / None / int) 轉換為乾淨文字，避免本機模型回傳物件或 null 導致崩潰"""
+        if val is None:
+            return ""
+        if isinstance(val, str):
+            return val.strip()
+        if isinstance(val, dict):
+            sep = "\n" if multiline else "；"
+            parts = []
+            for k, v in val.items():
+                if isinstance(v, (dict, list)):
+                    v_str = json.dumps(v, ensure_ascii=False)
+                else:
+                    v_str = "" if v is None else str(v)
+                parts.append(f"{k}：{v_str}")
+            return sep.join(parts).strip()
+        if isinstance(val, list):
+            sep = "\n" if multiline else "；"
+            return sep.join(_coerce_text_field(item, multiline=False) for item in val if item is not None).strip()
+        return str(val).strip()
+
     try:
+        cfg = get_settings()
+        turn_max_tokens = max(int(cfg.max_tokens or 2500), 2500)
         raw_resp = await AIService.call_llm(
             system_prompt=sys_prompt,
             user_prompt=user_prompt,
-            max_tokens=2500
+            max_tokens=turn_max_tokens
         )
         if not raw_resp or not raw_resp.strip():
             raise HTTPException(status_code=502, detail="AI 模型回傳內容為空白，請檢查 API Key 設定或網路連線")
 
-        data = extract_json_data(raw_resp)
+        data = extract_json_data(raw_resp, expected_type="object")
         if isinstance(data, list) and len(data) > 0 and isinstance(data[0], dict):
             data = data[0]
 
+        # 若模型外層多包了一層容器（如 {"game_turn": {...}} / {"data": {...}} / {"result": {...}}），自動解包
+        if isinstance(data, dict) and not any(k in data for k in ("story_continuation", "story", "narrative", "story_text", "content", "plot", "劇情", "正文")):
+            for wrapper_key in ("game_turn", "turn", "data", "result", "response", "output"):
+                if isinstance(data.get(wrapper_key), dict):
+                    data = data[wrapper_key]
+                    break
+
         if not isinstance(data, dict):
-            raise HTTPException(status_code=502, detail="AI 模型未回傳有效的 JSON 劇情格式")
+            fallback = extract_game_turn_fallback(clean_json_string(raw_resp)) or extract_game_turn_fallback(raw_resp)
+            if fallback:
+                data = fallback
+            else:
+                raise HTTPException(status_code=502, detail="AI 模型未回傳有效的 JSON 劇情格式")
 
-        story_continuation = (data.get("story_continuation") or data.get("story") or "").strip()
+        raw_story = None
+        for skey in ("story_continuation", "story", "narrative", "story_text", "content", "plot", "劇情", "正文"):
+            if data.get(skey):
+                raw_story = data.get(skey)
+                break
+        story_continuation = _coerce_text_field(raw_story, multiline=True)
+
+        # 二次救援：若標準解析得到的 dict 缺少劇情（例如誤抓了某個子物件），直接從 raw_resp 進行強健正則提取
         if not story_continuation:
-            raise HTTPException(status_code=502, detail="AI 模型未能產出劇情正文（回傳文字為空白）")
+            fallback = extract_game_turn_fallback(clean_json_string(raw_resp)) or extract_game_turn_fallback(raw_resp)
+            if fallback and fallback.get("story_continuation"):
+                data = fallback
+                story_continuation = _coerce_text_field(data.get("story_continuation"), multiline=True)
 
-        raw_choices = data.get("choices") or []
+        if not story_continuation:
+            preview = clean_json_string(raw_resp)[:180].replace("\n", " ")
+            print(f"[game-turn] Failed to extract story_continuation. Raw preview: {preview}")
+            raise HTTPException(
+                status_code=502,
+                detail=f"AI 模型未能產出劇情正文（解析後 story_continuation 為空白）。原始輸出開頭：{preview}"
+            )
+
+        raw_choices = data.get("choices") or data.get("options") or []
         formatted_choices = []
         if isinstance(raw_choices, list):
             for i, opt in enumerate(raw_choices, 1):
                 if isinstance(opt, dict):
+                    opt_text = _coerce_text_field(opt.get("text") or opt.get("label") or opt.get("action") or opt.get("content"))
+                    if not opt_text:
+                        continue
                     formatted_choices.append({
-                        "id": opt.get("id") or f"opt-{uuid.uuid4().hex[:6]}",
-                        "text": opt.get("text", f"行動決策 {i}"),
-                        "hint": opt.get("hint", "")
+                        "id": _coerce_text_field(opt.get("id")) or f"opt-{uuid.uuid4().hex[:6]}",
+                        "text": opt_text,
+                        "hint": _coerce_text_field(opt.get("hint") or opt.get("description") or "")
                     })
-                elif isinstance(opt, str):
+                elif isinstance(opt, str) and opt.strip():
                     formatted_choices.append({
                         "id": f"opt-{uuid.uuid4().hex[:6]}",
-                        "text": opt,
+                        "text": opt.strip(),
                         "hint": ""
                     })
 
@@ -808,17 +873,17 @@ async def api_ai_game_turn(req: GameTurnRequest):
                 "hint": "保持謹慎與警惕"
             })
 
-        status_summary = data.get("status_summary", "")
-        updated_player_stats = data.get("updated_player_stats", "") if enable_player_stats else ""
-        stats_changes = data.get("stats_changes", "") if enable_player_stats else ""
+        status_summary = _coerce_text_field(data.get("status_summary"), multiline=False)
+        updated_player_stats = _coerce_text_field(data.get("updated_player_stats"), multiline=True) if enable_player_stats else ""
+        stats_changes = _coerce_text_field(data.get("stats_changes"), multiline=False) if enable_player_stats else ""
         current_round = len(req.history) + 1
 
         return {
             "story_continuation": story_continuation,
             "choices": formatted_choices[:target_choice_count],
             "status_summary": status_summary,
-            "updated_player_stats": updated_player_stats.strip() if updated_player_stats else current_player_stats,
-            "stats_changes": stats_changes.strip(),
+            "updated_player_stats": updated_player_stats if updated_player_stats else current_player_stats,
+            "stats_changes": stats_changes,
             "round": current_round,
             "triggered_lore_items": triggered_lore_items
         }
