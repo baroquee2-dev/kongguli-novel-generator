@@ -200,6 +200,17 @@ export const GameFrontstageView: React.FC<Props> = ({
     }
   }, [turns, isAdvancingTurn, errorMessage, viewMode]);
 
+  // 同步外部傳入的 currentGame（避免重整頁面時 playingGame 短暫為 null 導致點擊選項無反應）
+  useEffect(() => {
+    if (!currentGame) return;
+    if (!playingGame || (activeGameId && currentGame.id === activeGameId && playingGame.id !== currentGame.id)) {
+      setPlayingGame(currentGame);
+      if (!activeGameId && currentGame.id) {
+        setActiveGameId(currentGame.id);
+      }
+    }
+  }, [currentGame, activeGameId]);
+
   // 元件掛載時，若預設為 'play' 模式，自動還原進度與資料
   useEffect(() => {
     const restoreSavedProgress = async () => {
@@ -393,7 +404,26 @@ export const GameFrontstageView: React.FC<Props> = ({
 
   // 推進遊戲回合核心邏輯
   const advanceTurn = async (actionText: string, actionType: 'preset' | 'custom') => {
-    if (!playingGame || !actionText.trim() || isAdvancingTurn) return;
+    if (!actionText.trim() || isAdvancingTurn) return;
+
+    // 若因頁面重整或後端重啟導致 playingGame 尚未載入，先自動補抓遊戲資料，避免點擊無反應
+    let activeGame = playingGame;
+    if (!activeGame) {
+      const fallbackId = activeGameId || currentGame?.id;
+      if (!fallbackId) {
+        setErrorMessage('尚未載入有效的遊戲專案，請先返回大廳重新選擇遊戲。');
+        return;
+      }
+      try {
+        activeGame = (currentGame && currentGame.id === fallbackId)
+          ? currentGame
+          : await api.getGame(fallbackId);
+        setPlayingGame(activeGame);
+      } catch (loadErr: any) {
+        setErrorMessage(loadErr?.message || '無法連線至後端載入遊戲設定，請確認後端服務是否正常運行。');
+        return;
+      }
+    }
 
     // ★★★ 完整快照：記錄行動前之完整狀態，用於出錯或空白時精確回滾 ★★★
     const previousTurns = turns.map(t => ({ ...t }));
@@ -426,9 +456,9 @@ export const GameFrontstageView: React.FC<Props> = ({
     }));
 
     try {
-      const isStatsEnabled = Boolean(playingGame.game_rules?.enable_player_stats);
+      const isStatsEnabled = Boolean(activeGame.game_rules?.enable_player_stats);
       const response = await api.playGameTurn({
-        game_id: playingGame.id,
+        game_id: activeGame.id,
         current_action: actionText.trim(),
         action_type: actionType,
         history: historyPayload,
@@ -468,7 +498,7 @@ export const GameFrontstageView: React.FC<Props> = ({
       setFailedAction(null);
 
       // 推進成功後才持久化儲存
-      saveAdventureSession(playingGame.id, finalTurns, nextChoices, isStatsEnabled ? nextStats : undefined);
+      saveAdventureSession(activeGame.id, finalTurns, nextChoices, isStatsEnabled ? nextStats : undefined);
       setLastSavedTime(new Date().toLocaleTimeString());
     } catch (err: any) {
       console.error('推進劇情失敗:', err);
